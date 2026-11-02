@@ -1501,7 +1501,7 @@ function DocumentSheet({
       <div
         className={cn(
           "mx-auto min-h-full w-full rounded-t-lg bg-background text-foreground",
-          width === "prose" ? "max-w-3xl" : "max-w-5xl",
+          width === "prose" ? "max-w-5xl" : "max-w-5xl",
         )}
       >
         {children}
