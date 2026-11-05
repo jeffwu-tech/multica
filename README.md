@@ -60,6 +60,7 @@ To run them, build every component from this branch with two Windows scripts:
 | --- | --- |
 | [`scripts/multica-agents.ps1`](scripts/multica-agents.ps1) | Export a workspace's projects, agents, skills and autopilots to JSON, and re-create them in another workspace. |
 | [`scripts/install-selfhost-from-source.ps1`](scripts/install-selfhost-from-source.ps1) | Clone this branch, build the server, web app and `multica.exe`, start them, sign in, and import an export. |
+| [`scripts/multica-data.ps1`](scripts/multica-data.ps1) | Back up all server data (database and uploads), or replace a server's data with a backup. |
 
 ### 1. Export from the old machine
 
@@ -131,6 +132,25 @@ Not migrated: issues, run history, chat sessions, member or team invocation perm
 Composio allow-lists, project priority and workflows, and webhook trigger URLs (webhook triggers
 get a new URL). Projects keep their exported local paths, so clone each repository to the same
 path on the new machine; the import warns about any path that does not exist yet.
+
+### Move all data instead
+
+To move everything, including issues, comments, run history, chat and attachments, copy the
+whole server instead of importing agents. Install with `-SkipSetup` (no `-AgentsSpec`), then:
+
+```powershell
+# Old machine: writes multica-backup-<time>\ (database dump, uploads, backup.json)
+pwsh .\scripts\multica-data.ps1 -Backup -Path "$env:OneDrive\multica-backups"
+
+# New machine, after the folder has synced: replaces ALL data on this server
+pwsh .\scripts\multica-data.ps1 -Restore -Path "$env:OneDrive\multica-backups\multica-backup-<time>"
+```
+
+Restore first saves the current data to `%LOCALAPPDATA%\multica-backups\pre-restore-<time>`, and
+refuses a backup made by newer code than the checkout unless `-Force` is passed. Afterwards, run
+`multica setup self-host` to sign in again, re-bind each agent to this machine's runtime with
+`multica agent update <agent-id> --runtime-id <id>`, and pause autopilots on the old server.
+Only one machine should serve the data at a time; never share the Docker disk image between machines.
 
 ### Update, logs and stop
 
