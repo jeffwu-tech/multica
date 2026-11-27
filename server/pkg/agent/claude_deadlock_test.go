@@ -38,10 +38,6 @@ func TestMain(m *testing.M) {
 		runFakeCursorStream(mode)
 		os.Exit(0)
 	}
-	if os.Getenv(copilotFakeStreamEnv) != "" {
-		runFakeCopilotStream()
-		os.Exit(0)
-	}
 	switch mode := os.Getenv("CLAUDE_FAKE_MODE"); mode {
 	case "":
 		// Preserve the production relationships while avoiding hundreds of
@@ -68,6 +64,9 @@ func TestMain(m *testing.M) {
 	case "usage_fixture":
 		runFakeClaudeUsageFixture()
 		os.Exit(0)
+	case "pending_control_result":
+		runFakeClaudePendingControlResult()
+		os.Exit(0)
 	case "supplement":
 		runFakeClaudeSupplement()
 		os.Exit(0)
@@ -79,6 +78,9 @@ func TestMain(m *testing.M) {
 		os.Exit(0)
 	case "background_control_request":
 		runFakeClaudeBackgroundControlRequest()
+		os.Exit(0)
+	case "resume_interrupted_turn":
+		runFakeClaudeResumeInterruptedTurn()
 		os.Exit(0)
 	case "async_launched_tool_result":
 		runFakeClaudeAsyncLaunchedToolResult()

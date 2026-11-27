@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -47,48 +49,49 @@ type copilotEventState struct {
 	// consumed the whole stdin prompt and ran to completion.
 	sawResult bool
 
-	// Token usage arrives on several different events, so each source is
-	// collected separately and resolved once at the end by resolveUsage.
+	// Token usage arrives from up to four sources, so each is accumulated
+	// separately and resolved once at the end by resolveUsage.
 	//
-	//	session.usage_checkpoint  cumulative per-model session totals (current CLIs)
-	//	session.shutdown          the same cumulative totals (older CLIs only)
-	//	assistant.usage           per model call, full breakdown (older CLIs only)
-	//	assistant.message         outputTokens only (older CLIs only)
+	//	session.shutdown       per-model session totals, full breakdown
+	//	--usage-output-file    the same session totals, written on exit
+	//	assistant.usage        per model call, full breakdown
+	//	assistant.message      outputTokens only — legacy, older CLIs
 	//
-	// They must never be summed together: all of them describe the same tokens.
-	callUsage map[string]TokenUsage
-	msgUsage  map[string]TokenUsage
-	// sessionTotals is the latest cumulative snapshot, in the CLI's raw shape
-	// (inputTokens still includes the cache tiers). Each snapshot replaces the
-	// previous one.
-	sessionTotals map[string]copilotUsageData
-	// resumed marks a run that continued an existing Copilot session. The CLI
-	// restores its accumulators on resume, so sessionTotals then also carries
-	// every earlier run's tokens.
+	// They must never be summed together: all four describe the same tokens.
+	callUsage     map[string]TokenUsage
+	msgUsage      map[string]TokenUsage
+	shutdownUsage map[string]TokenUsage
+	fileUsage     map[string]TokenUsage
+	// resumed marks a run that continued an existing Copilot session, which is
+	// what disqualifies the session.shutdown totals — see resolveUsage.
 	resumed bool
-	// baseline is the cumulative snapshot the resumed session had reached
-	// before this run started, read from the CLI's session log. nil means it
-	// is unknown, which disqualifies sessionTotals on a resumed run.
-	baseline map[string]copilotUsageData
 }
 
 // resolveUsage picks the single best usage source this run produced, most
 // complete first.
 //
-// The session totals are the CLI's own accounting, so they cannot be
-// short-changed by an individual model call that failed to report. On a fresh
-// session they ARE this run; on a resumed one they are scoped to this run by
-// subtracting the baseline. Without a baseline a resumed run falls through:
-// reporting the raw totals would bill every earlier turn again, and
-// under-reporting beats double-billing.
+// On a fresh session, session.shutdown is the CLI's own final accounting for
+// the whole session — which here IS this run — so it is the most complete
+// source available and cannot be short-changed by an individual model call
+// that failed to report. It is unusable on a resumed run: the CLI restores its
+// accumulators from a checkpoint, so it also carries every earlier turn's
+// tokens, and reporting that on a follow-up would bill the same tokens once per
+// turn. Under-reporting beats double-billing, so a resumed run falls through.
+//
+// The --usage-output-file summary is the source modern CLIs actually deliver,
+// since they filter session.shutdown out of the JSON stream. It holds the same
+// session totals, so it follows the same rule and is skipped on resume.
 //
 // assistant.usage is per model call, so it measures exactly this run either
 // way. assistant.message is last: it only ever carries output tokens, so
 // letting it win over a source with the full breakdown would silently drop the
 // input and cache tiers.
 func (st *copilotEventState) resolveUsage() map[string]TokenUsage {
-	if run := st.runTotals(); hasTokens(run) {
-		return run
+	if !st.resumed && hasTokens(st.shutdownUsage) {
+		return st.shutdownUsage
+	}
+	if !st.resumed && hasTokens(st.fileUsage) {
+		return st.fileUsage
 	}
 	if hasTokens(st.callUsage) {
 		return st.callUsage
@@ -97,40 +100,6 @@ func (st *copilotEventState) resolveUsage() map[string]TokenUsage {
 		return st.msgUsage
 	}
 	return map[string]TokenUsage{}
-}
-
-// runTotals scopes the cumulative session snapshot to this run.
-func (st *copilotEventState) runTotals() map[string]TokenUsage {
-	out := make(map[string]TokenUsage)
-	if st.resumed && st.baseline == nil {
-		return out
-	}
-	for model, cur := range st.sessionTotals {
-		prev := st.baseline[model]
-		addUsage(out, model,
-			nonNegativeTokens(cur.InputTokens-prev.InputTokens),
-			nonNegativeTokens(cur.OutputTokens-prev.OutputTokens),
-			nonNegativeTokens(cur.CacheReadTokens-prev.CacheReadTokens),
-			nonNegativeTokens(cur.CacheWriteTokens-prev.CacheWriteTokens))
-	}
-	return out
-}
-
-// setSessionTotals records a cumulative snapshot. An empty snapshot is
-// ignored: totals never shrink, so it can only mean a payload shape that
-// omitted them, and it must not wipe a real earlier snapshot.
-func (st *copilotEventState) setSessionTotals(metrics map[string]copilotShutdownModelMetric) {
-	if len(metrics) == 0 {
-		return
-	}
-	totals := make(map[string]copilotUsageData, len(metrics))
-	for model, m := range metrics {
-		if model == "" {
-			model = st.activeModel
-		}
-		totals[model] = m.Usage
-	}
-	st.sessionTotals = totals
 }
 
 // hasTokens reports whether a source carries any real numbers. Presence alone
@@ -188,12 +157,33 @@ func (st *copilotEventState) finalOutput() string {
 
 func newCopilotEventState(seedModel string, resumed bool) *copilotEventState {
 	return &copilotEventState{
-		activeModel: seedModel,
-		finalStatus: "completed",
-		callUsage:   make(map[string]TokenUsage),
-		msgUsage:    make(map[string]TokenUsage),
-		resumed:     resumed,
+		activeModel:   seedModel,
+		finalStatus:   "completed",
+		callUsage:     make(map[string]TokenUsage),
+		msgUsage:      make(map[string]TokenUsage),
+		shutdownUsage: make(map[string]TokenUsage),
+		fileUsage:     make(map[string]TokenUsage),
+		resumed:       resumed,
 	}
+}
+
+// applyUsageFile folds the JSON summary Copilot writes to --usage-output-file
+// into fileUsage. Only modelMetrics is read: agentMetrics breaks the same
+// totals down by sub-agent, so adding it would count every token twice. A
+// missing or malformed file leaves fileUsage empty, and the run stays
+// unreported rather than recording zero.
+func (st *copilotEventState) applyUsageFile(raw []byte) error {
+	var summary copilotShutdownData
+	if err := json.Unmarshal(raw, &summary); err != nil {
+		return err
+	}
+	for model, m := range summary.ModelMetrics {
+		if model == "" {
+			model = st.activeModel
+		}
+		addUsage(st.fileUsage, model, m.Usage.InputTokens, m.Usage.OutputTokens, m.Usage.CacheReadTokens, m.Usage.CacheWriteTokens)
+	}
+	return nil
 }
 
 // handleCopilotEvent processes a single parsed copilotEvent, updates state,
@@ -289,12 +279,17 @@ func handleCopilotEvent(evt copilotEvent, st *copilotEventState) []Message {
 		}
 		addUsage(st.callUsage, model, u.InputTokens, u.OutputTokens, u.CacheReadTokens, u.CacheWriteTokens)
 
-	case "session.usage_checkpoint", "session.shutdown":
-		// Cumulative per-model session totals. Current CLIs emit
-		// session.usage_checkpoint after every turn and keep session.shutdown
-		// off stdout; older CLIs emitted only session.shutdown.
-		if metrics, ok := copilotSnapshotMetrics(evt); ok {
-			st.setSessionTotals(metrics)
+	case "session.shutdown":
+		// Session-wide per-model totals, emitted once as the session tears down.
+		var sd copilotShutdownData
+		if err := json.Unmarshal(evt.Data, &sd); err != nil {
+			return nil
+		}
+		for model, m := range sd.ModelMetrics {
+			if model == "" {
+				model = st.activeModel
+			}
+			addUsage(st.shutdownUsage, model, m.Usage.InputTokens, m.Usage.OutputTokens, m.Usage.CacheReadTokens, m.Usage.CacheWriteTokens)
 		}
 
 	case "assistant.reasoning", "assistant.reasoning_delta":
@@ -398,6 +393,24 @@ func (b *copilotBackend) Execute(ctx context.Context, prompt string, opts ExecOp
 
 	// The task prompt is delivered on stdin, never argv (see buildCopilotArgs).
 	args := buildCopilotArgs(opts, b.cfg.Logger)
+
+	// Modern CLIs keep token counts out of the JSON stream and only write them
+	// to --usage-output-file on exit, so give each run its own file to read.
+	// Without it the run still works; it just reports no usage, as before.
+	usageFile := ""
+	if copilotUsageFileSupported(b.cfg) {
+		if dir, err := os.MkdirTemp("", "multica-copilot-usage-"); err != nil {
+			b.cfg.Logger.Warn("copilot usage file unavailable", "error", err)
+		} else {
+			usageFile = filepath.Join(dir, "usage.json")
+			args = append(args, "--usage-output-file", usageFile)
+		}
+	}
+	removeUsageFile := func() {
+		if usageFile != "" {
+			_ = os.RemoveAll(filepath.Dir(usageFile))
+		}
+	}
 	cmd, _, _ := b.cfg.commandAt(execName).execVia(runCtx, chooseCopilotInvocation, lookedUp, args, b.cfg.Logger)
 	hideAgentWindow(cmd)
 	b.cfg.logAgentCommandWithPrompt(cmd, newAgentCommandLogArgs(args), len(prompt))
@@ -407,21 +420,16 @@ func (b *copilotBackend) Execute(ctx context.Context, prompt string, opts ExecOp
 	}
 	cmd.Env = buildEnv(b.cfg.Env)
 
-	// Read before the process starts: the CLI appends this run's own
-	// checkpoints to the same log.
-	var baseline map[string]copilotUsageData
-	if opts.ResumeSessionID != "" {
-		baseline = b.loadUsageBaseline(cmd.Env, opts)
-	}
-
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		cancel()
+		removeUsageFile()
 		return nil, fmt.Errorf("copilot stdout pipe: %w", err)
 	}
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		cancel()
+		removeUsageFile()
 		return nil, fmt.Errorf("copilot stdin pipe: %w", err)
 	}
 	var closeStdinOnce sync.Once
@@ -432,6 +440,7 @@ func (b *copilotBackend) Execute(ctx context.Context, prompt string, opts ExecOp
 	if err := startOwnedProcessTree(cmd, b.cfg.Logger); err != nil {
 		closeStdin()
 		cancel()
+		removeUsageFile()
 		return nil, fmt.Errorf("start copilot: %w", err)
 	}
 
@@ -455,6 +464,7 @@ func (b *copilotBackend) Execute(ctx context.Context, prompt string, opts ExecOp
 		defer cancel()
 		defer close(msgCh)
 		defer close(resCh)
+		defer removeUsageFile()
 
 		startTime := time.Now()
 		seedModel := opts.Model
@@ -462,7 +472,6 @@ func (b *copilotBackend) Execute(ctx context.Context, prompt string, opts ExecOp
 			seedModel = "copilot"
 		}
 		st := newCopilotEventState(seedModel, opts.ResumeSessionID != "")
-		st.baseline = baseline
 
 		go func() {
 			<-runCtx.Done()
@@ -495,6 +504,18 @@ func (b *copilotBackend) Execute(ctx context.Context, prompt string, opts ExecOp
 
 		exitErr := cmd.Wait()
 		releaseProcessGroup(cmd)
+		if usageFile != "" {
+			// Written on exit, so it is complete once Wait returns. A process
+			// that was killed or crashed may leave none; that run stays unreported.
+			if raw, err := os.ReadFile(usageFile); err == nil {
+				if err := st.applyUsageFile(raw); err != nil {
+					b.cfg.Logger.Warn("copilot usage file unreadable", "error", err)
+				}
+			} else if !os.IsNotExist(err) {
+				b.cfg.Logger.Warn("copilot usage file unreadable", "error", err)
+			}
+			removeUsageFile()
+		}
 		duration := time.Since(startTime)
 
 		// Wait closes the process pipes, so a prompt write still blocked when
@@ -533,14 +554,24 @@ func (b *copilotBackend) Execute(ctx context.Context, prompt string, opts ExecOp
 		usage := st.resolveUsage()
 		// A run that produced output but no tokens is a silent billing hole:
 		// the daemon skips reporting empty usage, so nothing surfaces anywhere
-		// downstream. Log it so a regression is visible from the daemon log.
+		// downstream. The JSON stream has carried no usable tokens since Copilot
+		// CLI 1.0.77 (see copilotUsageData), which went unnoticed until a user
+		// reported it — log it so the next regression is visible from the
+		// daemon log alone.
 		if len(usage) == 0 && st.finalStatus == "completed" {
+			hint := "Copilot CLI filters assistant.usage and session.shutdown out of --output-format json; token counts come only from --usage-output-file"
+			switch {
+			case usageFile == "":
+				hint += ", which is passed to the built-in Copilot CLI " + copilotUsageFileMinVersion + " or newer"
+			case st.resumed:
+				hint += ", which holds session totals and is not reported on a resumed session"
+			default:
+				hint += ", which this run did not write"
+			}
 			b.cfg.Logger.Warn("copilot reported no token usage",
 				"session", st.sessionID,
 				"model", st.activeModel,
-				"resumed", st.resumed,
-				"baseline_known", st.baseline != nil,
-				"hint", "Copilot CLI emitted no session.usage_checkpoint with modelMetrics, or this resumed run had no usage baseline in the Copilot session log")
+				"hint", hint)
 		}
 
 		resCh <- Result{
@@ -591,8 +622,9 @@ type copilotSessionStart struct {
 
 // copilotAssistantMessage is data payload for "assistant.message".
 //
-// OutputTokens is optional in the CLI's own event schema and current CLIs no
-// longer populate it; token accounting comes from session.usage_checkpoint.
+// OutputTokens is optional in the CLI's own event schema and is the ONLY token
+// field that survives onto the `--output-format json` stream — see the
+// suppression note on copilotUsageData.
 type copilotAssistantMessage struct {
 	MessageID     string               `json:"messageId"`
 	Model         string               `json:"model"`
@@ -603,19 +635,20 @@ type copilotAssistantMessage struct {
 	ReasoningText string               `json:"reasoningText,omitempty"`
 }
 
-// copilotUsageData is a token breakdown: the "assistant.usage" payload (one
-// record per model API call) and the per-model usage inside the cumulative
-// session snapshots.
+// copilotUsageData is data payload for "assistant.usage": one record per model
+// API call, carrying the only complete token breakdown the CLI produces.
 //
 // InputTokens INCLUDES the cached tiers; addUsage subtracts them back out. The
 // payload also carries reasoningTokens, deliberately not parsed here: those are
 // a subset of outputTokens, so counting them would double-bill reasoning.
 //
-// NOTE (Copilot CLI 1.0.77+): the CLI's JSONL writer drops a fixed set of
-// event types before writing stdout, including "assistant.usage" and
-// "session.shutdown". "session.usage_checkpoint" is not on that list, and it is
-// what current CLIs are accounted from. The other sources are still parsed for
-// older CLIs.
+// NOTE (Copilot CLI 1.0.77): the CLI's JSONL writer drops a fixed set of event
+// types before writing stdout, and both "assistant.usage" and
+// "session.shutdown" are on that list — so on a current CLI neither reaches us
+// and Copilot runs report no tokens at all. Everything here is still parsed
+// because older CLIs, and any future build that stops filtering them, deliver
+// real numbers through exactly these events. The `result` event we already
+// parse carries premiumRequests and durations but no token counts.
 type copilotUsageData struct {
 	Model            string `json:"model"`
 	InputTokens      int64  `json:"inputTokens"`
@@ -630,35 +663,8 @@ type copilotShutdownData struct {
 	ModelMetrics map[string]copilotShutdownModelMetric `json:"modelMetrics"`
 }
 
-// copilotUsageCheckpointData is data payload for "session.usage_checkpoint",
-// emitted after each turn. Its accountingSnapshot holds the same cumulative
-// per-model totals session.shutdown reports.
-type copilotUsageCheckpointData struct {
-	AccountingSnapshot *copilotShutdownData `json:"accountingSnapshot"`
-}
-
 type copilotShutdownModelMetric struct {
 	Usage copilotUsageData `json:"usage"`
-}
-
-// copilotSnapshotMetrics extracts the cumulative per-model totals from a
-// session.usage_checkpoint or session.shutdown event.
-func copilotSnapshotMetrics(evt copilotEvent) (map[string]copilotShutdownModelMetric, bool) {
-	switch evt.Type {
-	case "session.usage_checkpoint":
-		var cp copilotUsageCheckpointData
-		if err := json.Unmarshal(evt.Data, &cp); err != nil || cp.AccountingSnapshot == nil {
-			return nil, false
-		}
-		return cp.AccountingSnapshot.ModelMetrics, true
-	case "session.shutdown":
-		var sd copilotShutdownData
-		if err := json.Unmarshal(evt.Data, &sd); err != nil {
-			return nil, false
-		}
-		return sd.ModelMetrics, true
-	}
-	return nil, false
 }
 
 // copilotToolRequest is one tool invocation inside assistant.message.
@@ -732,16 +738,37 @@ type copilotCodeChanges struct {
 // copilotBlockedArgs are flags hardcoded by the daemon that must not be
 // overridden by user-configured custom_args.
 var copilotBlockedArgs = map[string]blockedArgMode{
-	"-p":                blockedWithValue,
-	"--output-format":   blockedWithValue,
-	"--allow-all":       blockedStandalone, // tools + paths + URLs
-	"--allow-all-tools": blockedStandalone,
-	"--allow-all-paths": blockedStandalone,
-	"--allow-all-urls":  blockedStandalone,
-	"--yolo":            blockedStandalone,
-	"--no-ask-user":     blockedStandalone,
-	"--resume":          blockedWithValue,  // managed via ExecOptions.ResumeSessionID
-	"--acp":             blockedStandalone, // prevent switching to ACP mode
+	"-p":                  blockedWithValue,
+	"--prompt":            blockedWithValue,
+	"--output-format":     blockedWithValue,
+	"--allow-all":         blockedStandalone, // tools + paths + URLs
+	"--allow-all-tools":   blockedStandalone,
+	"--allow-all-paths":   blockedStandalone,
+	"--allow-all-urls":    blockedStandalone,
+	"--yolo":              blockedStandalone,
+	"--no-ask-user":       blockedStandalone,
+	"--resume":            blockedWithValue,  // managed via ExecOptions.ResumeSessionID
+	"--acp":               blockedStandalone, // prevent switching to ACP mode
+	"--usage-output-file": blockedWithValue,  // the daemon reads its own per-run file
+}
+
+// copilotUsageFileMinVersion is the oldest Copilot CLI whose changelog
+// documents --usage-output-file (1.0.81 extended it with per-agent metrics).
+// An older CLI may reject the unknown flag and fail every run, so it keeps
+// today's argv.
+const copilotUsageFileMinVersion = "1.0.81"
+
+// copilotUsageFileSupported reports whether this run may pass
+// --usage-output-file: only to GitHub's own Copilot binary, at a detected
+// version known to accept the flag. A custom runtime profile that speaks the
+// Copilot protocol is a different program and keeps the standard argv.
+func copilotUsageFileSupported(cfg Config) bool {
+	if !cfg.BuiltinRuntime {
+		return false
+	}
+	version, err := parseSemver(cfg.CLIVersion)
+	floor, _ := parseSemver(copilotUsageFileMinVersion)
+	return err == nil && !version.lessThan(floor)
 }
 
 // buildCopilotArgs assembles the argv for a one-shot copilot invocation.

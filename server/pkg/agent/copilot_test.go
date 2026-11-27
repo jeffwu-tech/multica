@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -708,10 +709,11 @@ func TestCopilotAssistantMessageModelAttribution(t *testing.T) {
 
 func TestCopilotModernStreamReportsNoUsage(t *testing.T) {
 	t.Parallel()
-	// Copilot CLI 1.0.77 shape without a session.usage_checkpoint: assistant.message
-	// without outputTokens or model, tool.execution_complete without model, and
-	// no assistant.usage / session.shutdown (the CLI filters both off stdout).
-	// With no checkpoint there is nothing to report.
+	// Copilot CLI 1.0.77 shape: assistant.message without outputTokens or model,
+	// tool.execution_complete without model, and no assistant.usage /
+	// session.shutdown (the CLI filters both off stdout). Nothing to report —
+	// this documents the upstream gap so a future CLI change shows up as a
+	// failing test rather than a silent one.
 	lines := []string{
 		`{"type":"session.start","data":{"sessionId":"s1","version":1,"producer":"copilot-agent"},"id":"e1","timestamp":"2026-08-04T08:00:00.000Z"}`,
 		`{"type":"assistant.turn_start","data":{"turnId":"t1"},"id":"e2","timestamp":"2026-08-04T08:00:01.000Z"}`,
@@ -1090,6 +1092,30 @@ func TestBuildCopilotArgsFiltersBlockedCustomArgs(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("expected --max-turns 50 to pass through, got %v", args)
+	}
+}
+
+func TestBuildCopilotArgsBlocksPromptAlias(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name       string
+		customArgs []string
+	}{
+		{"separate value", []string{"--prompt", "custom prompt", "--log-level", "debug"}},
+		{"inline value", []string{"--prompt=custom prompt", "--log-level", "debug"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			args := buildCopilotArgs(ExecOptions{
+				CustomArgs: tt.customArgs,
+			}, slog.Default())
+			want := buildCopilotArgs(ExecOptions{CustomArgs: []string{"--log-level", "debug"}}, slog.Default())
+			if !slices.Equal(args, want) {
+				t.Fatalf("args with prompt alias = %q, want %q", args, want)
+			}
+		})
 	}
 }
 
