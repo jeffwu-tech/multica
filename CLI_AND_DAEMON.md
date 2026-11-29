@@ -397,6 +397,7 @@ Daemon behavior is configured via flags or environment variables:
 | Runtime name | `--runtime-name` | `MULTICA_AGENT_RUNTIME_NAME` | `Local Agent` |
 | Workspaces root | — | `MULTICA_WORKSPACES_ROOT` | `~/multica_workspaces` |
 | Shared issue worktree (`local_directory` worktree mode) | — | `MULTICA_WORKTREE_SHARE_PER_ISSUE` | `false` (`true`: every run on an issue, by any agent, works in one persistent worktree on one branch, one run at a time) |
+| Agents that get a worktree (`local_directory` worktree mode) | — | `MULTICA_WORKTREE_AGENTS` | empty = every agent (comma-separated agent names, case-insensitive; when set, other agents get no checkout of the directory and never queue on the issue's shared worktree, e.g. reviewers of a pushed PR) |
 | Shared issue branch prefix | — | `MULTICA_WORKTREE_BRANCH_PREFIX` | `multica` |
 | Shared issue branch work item pattern | — | `MULTICA_WORKTREE_WORKITEM_PATTERN` | `\b(?:WI\|CS\|PRJ)\d{8}\b` (first match in the issue title names the branch; otherwise the issue key) |
 | GC enabled | — | `MULTICA_GC_ENABLED` | `true` (set `false`/`0` to disable) |

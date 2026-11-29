@@ -113,6 +113,7 @@ type Config struct {
 	Agents                         map[string]AgentEntry // keyed by provider: claude, codebuddy, codex, copilot, opencode, codearts, deveco, openclaw, hermes, pi, cursor, kimi, reasonix, dsh, kiro, antigravity, qoder, qoderclicn, traecli, grok, qwen, qwenpaw, droid, amp, mcode, muse, devin, dim, zeroclaw, museapp (plus built-in runtime identities from agent.BuiltinRuntimes, e.g. omp)
 	WorkspacesRoot                 string                // base path for execution envs (default: ~/multica_workspaces)
 	WorktreeSharePerIssue          bool                  // local_directory worktree mode: every run on one issue, by any agent, works in one persistent worktree on one branch, one run at a time (default: false)
+	WorktreeAgents                 []string              // agent names (case-insensitive) that get a local_directory worktree; when set, every other agent runs in a plain env root, with no checkout and no queue on a shared issue worktree (default: empty = every agent)
 	WorktreeBranchPrefix           string                // prefix of shared issue branches (default: multica)
 	WorktreeWorkItemPattern        string                // regexp whose first match in the issue title names a shared issue branch, else the issue key (default: \b(?:WI|CS|PRJ)\d{8}\b)
 	HealthPort                     int                   // local HTTP port for health checks (default: 19514)
@@ -616,6 +617,7 @@ func LoadConfig(overrides Overrides) (Config, error) {
 	gcArtifactPatterns := patternsFromEnv("MULTICA_GC_ARTIFACT_PATTERNS", DefaultGCArtifactPatterns)
 
 	worktreeSharePerIssue := boolFromEnv("MULTICA_WORKTREE_SHARE_PER_ISSUE", false)
+	worktreeAgents := listFromEnv("MULTICA_WORKTREE_AGENTS")
 	worktreeBranchPrefix := envOrDefault("MULTICA_WORKTREE_BRANCH_PREFIX", execenv.DefaultWorktreeBranchPrefix)
 	if err := execenv.ValidateBranchPrefix(worktreeBranchPrefix); err != nil {
 		return Config{}, fmt.Errorf("MULTICA_WORKTREE_BRANCH_PREFIX: %w", err)
@@ -667,6 +669,7 @@ func LoadConfig(overrides Overrides) (Config, error) {
 		Agents:                          agents,
 		WorkspacesRoot:                  workspacesRoot,
 		WorktreeSharePerIssue:           worktreeSharePerIssue,
+		WorktreeAgents:                  worktreeAgents,
 		WorktreeBranchPrefix:            worktreeBranchPrefix,
 		WorktreeWorkItemPattern:         worktreeWorkItemPattern,
 		GCEnabled:                       gcEnabled,
@@ -804,6 +807,17 @@ func ArtifactPatternsFromEnv() []string {
 // path separators are silently dropped — the GC artifact cleanup only matches
 // directory basenames, never paths, so a pattern like "foo/bar" is meaningless
 // and accepting it would just be a footgun.
+// listFromEnv splits a comma-separated variable, dropping blank entries.
+func listFromEnv(name string) []string {
+	var out []string
+	for _, p := range strings.Split(os.Getenv(name), ",") {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
 func patternsFromEnv(name string, defaults []string) []string {
 	raw := strings.TrimSpace(os.Getenv(name))
 	if raw == "" {

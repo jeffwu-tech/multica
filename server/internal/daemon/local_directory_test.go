@@ -1132,6 +1132,63 @@ func TestAcquireLocalDirectoryLockQueuesSharedIssueWorktree(t *testing.T) {
 	}
 }
 
+// With MULTICA_WORKTREE_AGENTS set, agents off the list (reviewers of a pushed
+// PR) get no worktree-mode assignment: no checkout, and no queue on the
+// issue's shared worktree, so they run beside its holder and each other.
+func TestOnlyWorktreeAgentsGetAWorktree(t *testing.T) {
+	t.Parallel()
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skipf("git is not available: %v", err)
+	}
+
+	const daemonID = "d-mine"
+	raw, err := json.Marshal(localDirectoryRef{
+		LocalPath:     createDaemonTestRepo(t),
+		DaemonID:      daemonID,
+		ExecutionMode: localDirectoryModeWorktree,
+	})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	resources := []ProjectResourceData{
+		{ID: "r1", ResourceType: localDirectoryResourceType, ResourceRef: raw},
+	}
+	d := &Daemon{
+		cfg: Config{
+			DaemonID:              daemonID,
+			WorkspacesRoot:        t.TempDir(),
+			WorktreeSharePerIssue: true,
+			WorktreeAgents:        []string{"CW-Coder"},
+		},
+		localPathLocks: NewLocalPathLocker(),
+		logger:         slog.Default(),
+	}
+	task := func(id, agentName string) Task {
+		return Task{ID: id, WorkspaceID: "ws-1", IssueID: "issue-1", Agent: &AgentData{Name: agentName}, ProjectResources: resources}
+	}
+
+	coder, abort := d.acquireLocalDirectoryLockIfNeeded(context.Background(), task("task-coder", "cw-coder"), slog.Default(), newTestTaskSlot(0))
+	if abort || coder == nil {
+		t.Fatalf("coder: abort=%v release=%v; want the issue lock", abort, coder != nil)
+	}
+	defer coder()
+
+	for _, reviewer := range []Task{task("task-codex", "codex-reviewer"), task("task-claude", "claude-reviewer")} {
+		if assignment, err := d.localDirectoryAssignment(reviewer); err != nil || assignment != nil {
+			t.Fatalf("%s: assignment = %+v, %v; want none", reviewer.Agent.Name, assignment, err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		release, abort := d.acquireLocalDirectoryLockIfNeeded(ctx, reviewer, slog.Default(), newTestTaskSlot(0))
+		cancel()
+		if abort || release != nil {
+			t.Fatalf("%s: abort=%v release=%v; want no lock", reviewer.Agent.Name, abort, release != nil)
+		}
+	}
+	if assignment, err := d.localDirectoryAssignment(task("task-coder", "cw-coder")); err != nil || assignment == nil {
+		t.Fatalf("coder: assignment = %v, %v; want the worktree assignment", assignment, err)
+	}
+}
+
 // The default and any unrecognised mode must keep the historical exclusive
 // lock. Failing open here would let a daemon older than the resource run two
 // tasks in one directory at once.

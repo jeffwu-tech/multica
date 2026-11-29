@@ -152,6 +152,28 @@ func localDirectoryAssignmentForTask(task Task, daemonID string) (*localDirector
 	return findLocalDirectoryAssignment(task.ProjectResources, daemonID)
 }
 
+// localDirectoryAssignment is localDirectoryAssignmentForTask plus the
+// daemon's WorktreeAgents: when that list is set, an agent not on it gets no
+// worktree-mode assignment, so it runs in a plain env root like a squad
+// leader — no checkout, no queue on the issue's shared worktree. Meant for
+// agents that need nothing from a local checkout (reviewers of a pushed PR),
+// where a checkout of a large repository costs far more than the run itself.
+func (d *Daemon) localDirectoryAssignment(task Task) (*localDirectoryAssignment, error) {
+	assignment, err := localDirectoryAssignmentForTask(task, d.cfg.DaemonID)
+	if err != nil || !assignment.UsesWorktree() || len(d.cfg.WorktreeAgents) == 0 {
+		return assignment, err
+	}
+	if task.Agent != nil {
+		name := strings.TrimSpace(task.Agent.Name)
+		for _, allowed := range d.cfg.WorktreeAgents {
+			if strings.EqualFold(name, allowed) {
+				return assignment, nil
+			}
+		}
+	}
+	return nil, nil
+}
+
 // localDirectoryLockExempt reports whether a task may run inside an in_place
 // local_directory WITHOUT serialising on the per-path mutex. It is asked only
 // after an assignment has been resolved and validated, so an exempt task still

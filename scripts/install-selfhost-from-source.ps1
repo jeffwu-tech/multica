@@ -16,8 +16,9 @@
         4. builds multica.exe inside the same golang image the backend Dockerfile uses
            (no local Go toolchain needed) and installs it to %USERPROFILE%\.multica\bin,
         5. sets the daemon's shared issue worktree settings as user environment
-           variables (MULTICA_WORKTREE_SHARE_PER_ISSUE=true and
-           MULTICA_WORKTREE_BRANCH_PREFIX=-WorktreeBranchPrefix), then runs
+           variables (MULTICA_WORKTREE_SHARE_PER_ISSUE=true,
+           MULTICA_WORKTREE_BRANCH_PREFIX=-WorktreeBranchPrefix and, when passed,
+           MULTICA_WORKTREE_AGENTS=-WorktreeAgents), then runs
            `multica setup self-host` (login + daemon start), or restarts the daemon
            when the CLI is already signed in to this server,
            On a fresh server, setup opens the web page to create the first workspace
@@ -55,6 +56,14 @@
     JWU/WI01234567). Saved as the user environment variable
     MULTICA_WORKTREE_BRANCH_PREFIX; required on the first install, after that the
     saved value is reused when omitted.
+
+.PARAMETER WorktreeAgents
+    Comma-separated agent names (case-insensitive) that get a local_directory
+    worktree, e.g. cw-coder. Every other agent then runs without a checkout and
+    never waits on an issue's shared worktree (reviewers of a pushed PR, say).
+    Saved as the user environment variable MULTICA_WORKTREE_AGENTS; when omitted
+    the saved value is kept, and -WorktreeAgents '' clears it so every agent gets
+    a worktree again.
 
 .PARAMETER Force
     Discard local changes or unpushed commits on -Branch in an existing
@@ -105,6 +114,7 @@ param(
     [string] $InstallDir = 'C:\git\GitHub\multica',
     [switch] $SkipSetup,
     [string] $WorktreeBranchPrefix,
+    [string] $WorktreeAgents,
     [switch] $Force,
     [string] $AgentsSpec,
     [string] $WorkspaceId,
@@ -113,6 +123,8 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+# Captured here: inside a function $PSBoundParameters is that function's own.
+$WorktreeAgentsBound = $PSBoundParameters.ContainsKey('WorktreeAgents')
 $ComposeFiles = @('-f', 'docker-compose.selfhost.yml', '-f', 'docker-compose.selfhost.build.yml')
 $BinDir = Join-Path $env:USERPROFILE '.multica\bin'
 $CliPath = Join-Path $BinDir 'multica.exe'
@@ -289,6 +301,27 @@ function Set-DaemonEnvironment {
         Set-Item -Path "env:$name" -Value $settings[$name]
     }
     Write-Ok "Daemon environment: MULTICA_WORKTREE_SHARE_PER_ISSUE=true, MULTICA_WORKTREE_BRANCH_PREFIX=$script:BranchPrefix"
+
+    # Bound-parameter check, so -WorktreeAgents '' clears the saved list while
+    # omitting the parameter keeps it.
+    if ($script:WorktreeAgentsBound) {
+        $agents = (($WorktreeAgents -split ',') | ForEach-Object { $_.Trim() } | Where-Object { $_ }) -join ','
+        if ($agents) {
+            [Environment]::SetEnvironmentVariable('MULTICA_WORKTREE_AGENTS', $agents, 'User')
+            Set-Item -Path 'env:MULTICA_WORKTREE_AGENTS' -Value $agents
+        } else {
+            [Environment]::SetEnvironmentVariable('MULTICA_WORKTREE_AGENTS', $null, 'User')
+            Remove-Item -Path 'env:MULTICA_WORKTREE_AGENTS' -ErrorAction SilentlyContinue
+        }
+    } else {
+        $agents = [Environment]::GetEnvironmentVariable('MULTICA_WORKTREE_AGENTS', 'User')
+        if ($agents) { Set-Item -Path 'env:MULTICA_WORKTREE_AGENTS' -Value $agents }
+    }
+    if ($agents) {
+        Write-Ok "Daemon environment: MULTICA_WORKTREE_AGENTS=$agents (other agents run without a worktree)"
+    } else {
+        Write-Ok 'Daemon environment: MULTICA_WORKTREE_AGENTS unset (every agent gets a worktree)'
+    }
 }
 
 # multica-agents.ps1 needs PowerShell 7.3+. Returns $null when this process qualifies,
